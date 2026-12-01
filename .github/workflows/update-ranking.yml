@@ -1,0 +1,33 @@
+name: Update Ranking
+
+on:
+  schedule:
+    - cron: '17 * * * *' # 毎時17分（00分の混雑を避けるため）
+  workflow_dispatch:     # 手動実行ボタン用
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build ranking.json
+        env:
+          GA4_PROPERTY_ID: ${{ secrets.GA4_PROPERTY_ID }}
+          GA4_CLIENT_EMAIL: ${{ secrets.GA4_CLIENT_EMAIL }}
+          GA4_PRIVATE_KEY: ${{ secrets.GA4_PRIVATE_KEY }}
+        run: node scripts/update-ranking.mjs
+
+      - name: Commit and push if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/ranking.json
+          git diff --cached --quiet || (git commit -m "Update ranking" && git push)
