@@ -2,15 +2,25 @@ name: Update Ranking
 
 on:
   schedule:
-    - cron: '17 * * * *' # 毎時17分（00分の混雑を避けるため）
-  workflow_dispatch:     # 手動実行ボタン用
+    - cron: '17 */2 * * *' # 2時間おき(17分に実行。00分の混雑を避ける)
+  workflow_dispatch:
+    inputs:
+      refresh:
+        description: '全記事のタイトル・画像を取り直す'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: update-ranking
+  cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -23,6 +33,7 @@ jobs:
           GA4_PROPERTY_ID: ${{ secrets.GA4_PROPERTY_ID }}
           GA4_CLIENT_EMAIL: ${{ secrets.GA4_CLIENT_EMAIL }}
           GA4_PRIVATE_KEY: ${{ secrets.GA4_PRIVATE_KEY }}
+          FORCE_REFRESH: ${{ inputs.refresh && '1' || '' }}
         run: node scripts/update-ranking.mjs
 
       - name: Commit and push if changed
