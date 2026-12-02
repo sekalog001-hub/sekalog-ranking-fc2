@@ -3,15 +3,11 @@ import path from 'node:path';
 import { webcrypto } from 'node:crypto';
 
 const BLOG_ORIGIN = 'https://pagcham56.blog.fc2.com';
-const MAX_ITEMS = 20;    // 1期間あたりの表示件数
-const FETCH_LIMIT = 25;  // 取得に失敗する記事に備えて、多めに取る
-const CONCURRENCY = 5;   // FC2への同時アクセス数
+const MAX_ITEMS = 20;      // 1期間あたりの表示件数
+const FETCH_LIMIT = 25;    // 取得に失敗する記事に備えて、多めに取る
+const CONCURRENCY = 5;     // FC2への同時アクセス数(負荷をかけすぎない)
 const OUTPUT_PATH = path.resolve('public/ranking.json');
-
-// 記事のタイトル・画像は、1日1回(日本時間の午前3時台)だけ、全記事を取り直す。
-// それ以外の実行では、前回のranking.jsonの内容を使い回す。手動実行でも、取り直せる。
-const utcHour = new Date().getUTCHours();
-const REFRESH_ALL = process.env.FORCE_REFRESH === '1' || (utcHour >= 18 && utcHour < 20);
+const FORCE_REFRESH = process.env.FORCE_REFRESH === '1'; // 手動実行で、全記事の情報を取り直す
 
 async function main() {
   const { GA4_PROPERTY_ID, GA4_CLIENT_EMAIL, GA4_PRIVATE_KEY } = process.env;
@@ -19,7 +15,7 @@ async function main() {
     throw new Error('環境変数（GA4_PROPERTY_ID / GA4_CLIENT_EMAIL / GA4_PRIVATE_KEY）が不足しています');
   }
 
-  const prevMemo = REFRESH_ALL ? new Map() : loadPreviousMemo(OUTPUT_PATH);
+  const prevMemo = FORCE_REFRESH ? new Map() : loadPreviousMemo(OUTPUT_PATH);
   const token = await getGoogleAccessToken(GA4_CLIENT_EMAIL, GA4_PRIVATE_KEY);
   const lastMonth = getLastMonthRangeJST();
 
@@ -29,14 +25,15 @@ async function main() {
     month: ['30daysAgo', 'today'],
     lastMonth: [lastMonth.startDate, lastMonth.endDate],
   };
-  const keys = Object.keys(ranges);
 
+  const keys = Object.keys(ranges);
   const lists = await Promise.all(
     keys.map((k) => fetchGa4TopPaths(token, GA4_PROPERTY_ID, ranges[k][0], ranges[k][1]))
   );
 
-  // 4つの期間の記事をまとめて、重複なしで、1回ずつだけ調べる
-  const metas = await resolveMetas([...new Set(lists.flat())], prevMemo);
+  // 4つの期間の記事をまとめて、重複なしで、1回ずつだけ取得する
+  const allPaths = [...new Set(lists.flat())];
+  const metas = await resolveMetas(allPaths, prevMemo);
 
   const payload = {};
   keys.forEach((k, i) => {
@@ -48,18 +45,17 @@ async function main() {
 
   fs.mkdirSync(path.dirname(OUTPUT_PATH), { recursive: true });
   fs.writeFileSync(OUTPUT_PATH, JSON.stringify(payload), 'utf8');
-  console.log('Saved ranking.json', Object.fromEntries(keys.map((k) => [k, payload[k].length])), { REFRESH_ALL });
+  console.log('Saved ranking.json', Object.fromEntries(keys.map((k) => [k, payload[k].length])));
 }
 
-// 前回のranking.jsonに載っている記事の、タイトル・画像を使い回す
+// 前回のranking.jsonに載っている記事は、取得し直さない(タイトル・画像を使い回す)
 function loadPreviousMemo(filePath) {
   const memo = new Map();
   if (!fs.existsSync(filePath)) return memo;
   try {
     const prev = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     for (const list of Object.values(prev)) {
-      if (!Array.isArray(list)) continue;
-      for (const item of list) {
+      for (const item of list || []) {
         if (item.url && item.title) memo.set(item.url, { title: item.title, image: item.image || '' });
       }
     }
