@@ -3,10 +3,15 @@ import path from 'node:path';
 import { webcrypto } from 'node:crypto';
 
 const BLOG_ORIGIN = 'https://pagcham56.blog.fc2.com';
-const MAX_ITEMS = 20;
-const FETCH_LIMIT = 25;
-const META_TTL_MS = 6 * 60 * 60 * 1000; // 6時間
+const MAX_ITEMS = 20;    // 1期間あたりの表示件数
+const FETCH_LIMIT = 25;  // 取得に失敗する記事に備えて、多めに取る
+const CONCURRENCY = 5;   // FC2への同時アクセス数
 const OUTPUT_PATH = path.resolve('public/ranking.json');
+
+// 記事のタイトル・画像は、1日1回(日本時間の午前3時台)だけ、全記事を取り直す。
+// それ以外の実行では、前回のranking.jsonの内容を使い回す。手動実行でも、取り直せる。
+const utcHour = new Date().getUTCHours();
+const REFRESH_ALL = process.env.FORCE_REFRESH === '1' || (utcHour >= 18 && utcHour < 20);
 
 async function main() {
   const { GA4_PROPERTY_ID, GA4_CLIENT_EMAIL, GA4_PRIVATE_KEY } = process.env;
@@ -14,55 +19,82 @@ async function main() {
     throw new Error('環境変数（GA4_PROPERTY_ID / GA4_CLIENT_EMAIL / GA4_PRIVATE_KEY）が不足しています');
   }
 
-  const prevMemo = loadPreviousMemo(OUTPUT_PATH);
-  const requestMemo = new Map();
+  const prevMemo = REFRESH_ALL ? new Map() : loadPreviousMemo(OUTPUT_PATH);
   const token = await getGoogleAccessToken(GA4_CLIENT_EMAIL, GA4_PRIVATE_KEY);
-  const lastMonthRange = getLastMonthRangeJST();
+  const lastMonth = getLastMonthRangeJST();
 
-  const [dayPaths, weekPaths, monthPaths, lastMonthPaths] = await Promise.all([
-    fetchGa4TopPaths(token, GA4_PROPERTY_ID, 'yesterday', 'today'),
-    fetchGa4TopPaths(token, GA4_PROPERTY_ID, '7daysAgo', 'today'),
-    fetchGa4TopPaths(token, GA4_PROPERTY_ID, '30daysAgo', 'today'),
-    fetchGa4TopPaths(token, GA4_PROPERTY_ID, lastMonthRange.startDate, lastMonthRange.endDate),
-  ]);
-
-  const [day, week, month, lastMonth] = await Promise.all([
-    hydrateArticles(dayPaths, prevMemo, requestMemo),
-    hydrateArticles(weekPaths, prevMemo, requestMemo),
-    hydrateArticles(monthPaths, prevMemo, requestMemo),
-    hydrateArticles(lastMonthPaths, prevMemo, requestMemo),
-  ]);
-
-  const payload = {
-    updatedAt: new Date().toISOString(),
-    day: day.filter((a) => a.title).slice(0, MAX_ITEMS),
-    week: week.filter((a) => a.title).slice(0, MAX_ITEMS),
-    month: month.filter((a) => a.title).slice(0, MAX_ITEMS),
-    lastMonth: lastMonth.filter((a) => a.title).slice(0, MAX_ITEMS),
+  const ranges = {
+    day: ['yesterday', 'today'],
+    week: ['7daysAgo', 'today'],
+    month: ['30daysAgo', 'today'],
+    lastMonth: [lastMonth.startDate, lastMonth.endDate],
   };
+  const keys = Object.keys(ranges);
+
+  const lists = await Promise.all(
+    keys.map((k) => fetchGa4TopPaths(token, GA4_PROPERTY_ID, ranges[k][0], ranges[k][1]))
+  );
+
+  // 4つの期間の記事をまとめて、重複なしで、1回ずつだけ調べる
+  const metas = await resolveMetas([...new Set(lists.flat())], prevMemo);
+
+  const payload = {};
+  keys.forEach((k, i) => {
+    payload[k] = lists[i]
+      .filter((p) => metas.get(p))
+      .slice(0, MAX_ITEMS)
+      .map((p) => ({ url: BLOG_ORIGIN + p, title: metas.get(p).title, image: metas.get(p).image }));
+  });
 
   fs.mkdirSync(path.dirname(OUTPUT_PATH), { recursive: true });
   fs.writeFileSync(OUTPUT_PATH, JSON.stringify(payload), 'utf8');
-  console.log('Saved ranking.json successfully.');
+  console.log('Saved ranking.json', Object.fromEntries(keys.map((k) => [k, payload[k].length])), { REFRESH_ALL });
 }
 
+// 前回のranking.jsonに載っている記事の、タイトル・画像を使い回す
 function loadPreviousMemo(filePath) {
   const memo = new Map();
   if (!fs.existsSync(filePath)) return memo;
   try {
     const prev = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    const now = Date.now();
-    for (const key of ['day', 'week', 'month', 'lastMonth']) {
-      for (const item of prev[key] || []) {
-        if (item.url && item.title && item.cachedAt && now - item.cachedAt < META_TTL_MS) {
-          memo.set(item.url, { title: item.title, image: item.image || '', cachedAt: item.cachedAt });
-        }
+    for (const list of Object.values(prev)) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (item.url && item.title) memo.set(item.url, { title: item.title, image: item.image || '' });
       }
     }
   } catch {
-    // 初回や破損時は無視して再取得
+    // 初回や破損時は、無視して取得し直す
   }
   return memo;
+}
+
+async function resolveMetas(paths, prevMemo) {
+  const result = new Map();
+  const missing = [];
+  for (const p of paths) {
+    const prev = prevMemo.get(BLOG_ORIGIN + p);
+    if (prev) result.set(p, prev);
+    else missing.push(p);
+  }
+  const fetched = await mapPool(missing, CONCURRENCY, (p) => fetchArticleMeta(BLOG_ORIGIN + p));
+  missing.forEach((p, i) => {
+    if (fetched[i] && fetched[i].title) result.set(p, fetched[i]);
+  });
+  return result;
+}
+
+async function mapPool(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 function getLastMonthRangeJST() {
@@ -87,6 +119,12 @@ async function fetchGa4TopPaths(token, propertyId, startDate, endDate) {
       dateRanges: [{ startDate, endDate }],
       dimensions: [{ name: 'pagePath' }],
       metrics: [{ name: 'screenPageViews' }],
+      dimensionFilter: {
+        filter: {
+          fieldName: 'pagePath',
+          stringFilter: { matchType: 'CONTAINS', value: 'blog-entry-' },
+        },
+      },
       orderBys: [{ metric: { metricName: 'screenPageViews' }, desc: true }],
       limit: 60,
     }),
@@ -106,44 +144,19 @@ async function fetchGa4TopPaths(token, propertyId, startDate, endDate) {
     counts.set(cleanPath, (counts.get(cleanPath) || 0) + views);
   }
 
+  // 閲覧数が同じ記事の順番が、実行のたびに入れ替わらないよう、URLでも並べる
   return [...counts.entries()]
-    .sort((a, b) => b[1] - a[1])
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .slice(0, FETCH_LIMIT)
-    .map(([pathName, views]) => ({ pathName, views }));
-}
-
-async function hydrateArticles(items, prevMemo, requestMemo) {
-  return Promise.all(
-    items.map(async ({ pathName, views }) => {
-      const fullUrl = `${BLOG_ORIGIN}${pathName}`;
-      if (!requestMemo.has(fullUrl)) {
-        requestMemo.set(
-          fullUrl,
-          (async () => {
-            if (prevMemo.has(fullUrl)) return prevMemo.get(fullUrl);
-            const meta = await fetchArticleMeta(fullUrl);
-            if (meta && meta.title) {
-              return { ...meta, cachedAt: Date.now() };
-            }
-            return { title: '', image: '', cachedAt: 0 };
-          })()
-        );
-      }
-      const meta = await requestMemo.get(fullUrl);
-      return {
-        url: fullUrl,
-        title: meta.title || '',
-        image: meta.image || '',
-        views,
-        cachedAt: meta.cachedAt || 0,
-      };
-    })
-  );
+    .map(([pathName]) => pathName);
 }
 
 async function fetchArticleMeta(url) {
   try {
-    const res = await fetch(url, { headers: { 'User-Agent': 'SekalogRankingBot/1.0' } });
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'SekalogRankingBot/1.0' },
+      signal: AbortSignal.timeout(15000),
+    });
     if (!res.ok) return null;
     const html = await res.text();
     const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
