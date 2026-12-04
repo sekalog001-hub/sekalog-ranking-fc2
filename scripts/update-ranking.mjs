@@ -29,6 +29,8 @@ async function main() {
     month: ['30daysAgo', 'today'],
     lastMonth: [lastMonth.startDate, lastMonth.endDate],
     popular90: ['90daysAgo', 'today'],
+    topDay: ['3daysAgo', 'today'],
+    topWeek: ['10daysAgo', 'today'],
   };
   const keys = Object.keys(ranges);
 
